@@ -360,7 +360,7 @@
       ".wa-lock-banner-text{flex:1 1 auto;}"+
       ".wa-lock-banner-text b{font-weight:700;}"+
       ".wa-lock-banner button{flex:none;background:#78350f;color:#fff;border:none;border-radius:6px;padding:7px 14px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit;}"+
-      "[data-wa-lock-disabled]{opacity:.5 !important;cursor:not-allowed !important;}";
+      "[data-wa-lock-disabled]{pointer-events:none !important;cursor:not-allowed !important;}";
     document.head.appendChild(style);
   }
 
@@ -545,12 +545,13 @@
       });
     }
 
-    // Finds the actual controls to disable for one container: itself, if
-    // it's a control, otherwise every button/input/select/textarea inside
-    // it. Marking each one with data-wa-lock-disabled (rather than just
-    // checking el.disabled) means release() only ever re-enables controls
-    // this lock itself disabled, never one the app disabled for its own
-    // reasons (e.g. a "Clear" button with nothing to clear).
+    // Finds the actual controls to lock for one container: itself, if it's
+    // a control, otherwise every button/input/select/textarea inside it.
+    // These are marked with data-wa-lock-disabled, which the CSS above
+    // turns into pointer-events:none — blocking clicks without touching
+    // the native disabled property, so nothing gets the browser's default
+    // greyed-out/dimmed look: the screen stays exactly as readable as it
+    // was, just unresponsive to clicks until the lock is free.
     function controlsIn(container){
       if (!container) return [];
       if (/^(button|input|select|textarea)$/i.test(container.tagName)) return [container];
@@ -561,9 +562,8 @@
       containers.forEach(function(c){
         controlsIn(c).forEach(function(el){
           if (locked){
-            if (!el.disabled){ el.disabled = true; el.setAttribute("data-wa-lock-disabled", "1"); }
+            el.setAttribute("data-wa-lock-disabled", "1");
           } else if (el.hasAttribute("data-wa-lock-disabled")){
-            el.disabled = false;
             el.removeAttribute("data-wa-lock-disabled");
           }
         });
