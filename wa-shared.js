@@ -360,7 +360,7 @@
       ".wa-lock-banner-text{flex:1 1 auto;}"+
       ".wa-lock-banner-text b{font-weight:700;}"+
       ".wa-lock-banner button{flex:none;background:#78350f;color:#fff;border:none;border-radius:6px;padding:7px 14px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit;}"+
-      ".wa-lock-overlay-active{pointer-events:none !important;user-select:none !important;opacity:.55 !important;filter:saturate(.65);transition:opacity .15s;}";
+      "[data-wa-lock-disabled]{opacity:.5 !important;cursor:not-allowed !important;}";
     document.head.appendChild(style);
   }
 
@@ -425,11 +425,16 @@
   //   db:         an initialized firebase.firestore() instance
   //   lockId:     "main" | "wa" | any string — one Firestore doc per id
   //   ownerName:  the name to show other devices while this one holds it
-  //   containers: DOM elements to read-only-overlay (pointer-events off +
-  //               dimmed) while someone else holds the lock — pass the
-  //               stable outer view containers (e.g. #schedule-view), not
-  //               elements render() replaces wholesale, so the class
-  //               survives the next re-render
+  //   containers: DOM elements to lock down while someone else holds the
+  //               lock, each either a standalone control (a button/input/
+  //               select/textarea, e.g. a toolbar "+ Add row" button — gets
+  //               disabled itself) or a wrapper (e.g. a board/grid element —
+  //               every button/input/select/textarea *inside* it gets
+  //               disabled, while the wrapper itself stays fully scrollable
+  //               and its plain read-only content stays visible and legible,
+  //               so other people can still view and search while one
+  //               person edits). Pass stable elements, not ones render()
+  //               replaces wholesale, so the lock survives the next re-render.
   //   onChange:   optional callback(state) fired whenever lock state changes
   //
   // Returns { noteActivity(), release(), takeOver(), getState(), destroy() }.
@@ -540,15 +545,40 @@
       });
     }
 
+    // Finds the actual controls to disable for one container: itself, if
+    // it's a control, otherwise every button/input/select/textarea inside
+    // it. Marking each one with data-wa-lock-disabled (rather than just
+    // checking el.disabled) means release() only ever re-enables controls
+    // this lock itself disabled, never one the app disabled for its own
+    // reasons (e.g. a "Clear" button with nothing to clear).
+    function controlsIn(container){
+      if (!container) return [];
+      if (/^(button|input|select|textarea)$/i.test(container.tagName)) return [container];
+      return Array.prototype.slice.call(container.querySelectorAll("button, input, select, textarea"));
+    }
+
+    function setLocked(locked){
+      containers.forEach(function(c){
+        controlsIn(c).forEach(function(el){
+          if (locked){
+            if (!el.disabled){ el.disabled = true; el.setAttribute("data-wa-lock-disabled", "1"); }
+          } else if (el.hasAttribute("data-wa-lock-disabled")){
+            el.disabled = false;
+            el.removeAttribute("data-wa-lock-disabled");
+          }
+        });
+      });
+    }
+
     var wasReadOnly = false;
     function refreshUI(){
       var readOnly = !!remote && !!remote.owner && !iAmOwner(remote) && !isStale(remote);
-      containers.forEach(function(c){ if (c) c.classList.toggle("wa-lock-overlay-active", readOnly); });
+      setLocked(readOnly);
       if (readOnly && !wasReadOnly){
         // The lock just changed hands while this device may have had a
-        // field mid-edit — pointer-events:none (above) stops new clicks,
-        // but an already-focused field still takes keystrokes, so blur it
-        // too if it's inside one of this lock's containers.
+        // field mid-edit — disabling it (above) stops new clicks, but an
+        // already-focused field still takes keystrokes, so blur it too if
+        // it's inside one of this lock's containers.
         var active = document.activeElement;
         if (active && containers.some(function(c){ return c && c.contains(active); })) active.blur();
       }
@@ -556,7 +586,7 @@
       var show = readOnly && anyContainerVisible();
       banner.style.display = show ? "flex" : "none";
       if (show){
-        bannerText.innerHTML = "<b>"+escText(remote.owner)+"</b> is currently editing"+(lockId==="wa" ? " the WA tracker" : " this screen")+" (started "+relativeAge(Date.now()-(remote.startedAtMs||Date.now()))+"). Your changes here won’t be saved until it’s free, or you can take over.";
+        bannerText.innerHTML = "<b>"+escText(remote.owner)+"</b> is currently editing"+(lockId==="wa" ? " the WA Tracker" : " the Daily Schedule / Installation Status")+" (started "+relativeAge(Date.now()-(remote.startedAtMs||Date.now()))+"). You can still look around and search, but changes won’t be saved until it’s free — or you can take over.";
       }
       restackBanners();
       onChange({ readOnly: readOnly, owner: remote && remote.owner, mine: iAmOwner(remote), startedAtMs: remote && remote.startedAtMs });
@@ -582,6 +612,7 @@
 
     function destroy(){
       destroyed = true;
+      setLocked(false);
       clearInterval(heartbeatTimer);
       clearInterval(uiTimer);
       if (unsub) unsub();

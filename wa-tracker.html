@@ -1280,7 +1280,12 @@
     // Edit lock: only meaningful once we're actually on the shared backend
     // (in local-only mode there's no "someone else" to contend with). Shares
     // its "wa" lock id with InstallPlanner.html's own WA Tracker tab, so
-    // whichever page starts editing first locks out the other.
+    // whichever page starts editing first locks out the other. Containers
+    // list only the board itself (every control inside it gets disabled,
+    // while the board stays fully scrollable/readable) plus the two
+    // standalone toolbar buttons that add/import new rows — not the whole
+    // page, so search, export, group-by, hide-delivered and row-height stay
+    // usable for whoever doesn't currently hold the lock.
     if (backendMode === "firebase" && dbRef){
       WA.ensureDeviceName(function(name){
         editLock = WA.createEditLock({
@@ -1288,9 +1293,10 @@
           lockId: "wa",
           ownerName: name,
           containers: [
-            document.querySelector(".board-wrap"),
+            document.getElementById("wa-board"),
             document.getElementById("add-btn"),
-            document.getElementById("import-btn")
+            document.getElementById("import-btn"),
+            document.getElementById("import-input")
           ]
         });
       });

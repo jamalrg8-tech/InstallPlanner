@@ -9955,10 +9955,22 @@ var INSTALLATION_STATUS_SEED_RAW = [
     // Edit locks: only meaningful once we're actually on the shared backend
     // (in local-only mode there's no "someone else" to contend with). Two
     // independent locks, so someone editing the WA tracker never locks out
-    // the Projects/Dashboard/Daily Schedule/Installation Status side and
-    // vice versa — see the long comment on WA.createEditLock() in
-    // wa-shared.js for the full design. The "wa" lock id is shared with
-    // wa-tracker.html's own lock, so either page locks out the other.
+    // the Daily Schedule/Installation Status side and vice versa — see the
+    // long comment on WA.createEditLock() in wa-shared.js for the full
+    // design. The "wa" lock id is shared with wa-tracker.html's own lock,
+    // so either page locks out the other.
+    //
+    // Containers list only the actual editable surfaces, not whole view
+    // wrappers: a board/grid element gets every control inside it disabled
+    // while staying fully scrollable and readable, and a standalone toolbar
+    // button (an Add/Import trigger) gets disabled itself. Nothing here
+    // touches search boxes, filters, exports, view-density/columns toggles
+    // or tab navigation, so someone else can keep looking around and
+    // searching while one person edits — only actually changing data is
+    // blocked. The Schedule/Team Allocation/project-detail/Dashboard views
+    // are left out entirely: they're retired/read-only in the current UI
+    // (see the view-tabs and renderDashboard() comments elsewhere in this
+    // file) and have nothing in them that writes data.
     if (backendMode === "firebase" && dbRef){
       WA.ensureDeviceName(function(name){
         mainLock = WA.createEditLock({
@@ -9966,24 +9978,26 @@ var INSTALLATION_STATUS_SEED_RAW = [
           lockId: "main",
           ownerName: name,
           containers: [
-            document.getElementById("add-btn"),
-            document.getElementById("import-input"),
-            document.getElementById("schedule-view"),
-            document.getElementById("detail-view"),
-            document.getElementById("allocation-view"),
-            document.getElementById("dashboard-view"),
-            document.getElementById("dashboard-drilldown-view"),
-            document.getElementById("daily-view"),
-            document.getElementById("installstatus-view"),
-            document.getElementById("installstatus-detail-view"),
-            document.getElementById("installstatus-gantt-view")
+            document.getElementById("daily-board"),
+            document.getElementById("daily-add-btn"),
+            document.getElementById("daily-paste-btn"),
+            document.getElementById("installstatus-board"),
+            document.getElementById("installstatus-add-current-btn"),
+            document.getElementById("installstatus-add-upcoming-btn"),
+            document.getElementById("installstatus-detail-title"),
+            document.getElementById("installstatus-detail-fields")
           ]
         });
         waLock = WA.createEditLock({
           db: dbRef,
           lockId: "wa",
           ownerName: name,
-          containers: [ document.getElementById("wa-view") ]
+          containers: [
+            document.getElementById("wa-tracker-board"),
+            document.getElementById("wa-add-btn"),
+            document.getElementById("wa-import-btn"),
+            document.getElementById("wa-import-input")
+          ]
         });
       });
       // Not stuck in local-only mode at startup, but the background
