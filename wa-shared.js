@@ -332,6 +332,274 @@
     }
   }
 
+  // ---- Device name capture + cross-device edit lock. Both pieces build
+  // their own DOM dynamically (a modal, a fixed banner, one shared <style>
+  // tag) rather than requiring new markup in either host page, so both
+  // InstallPlanner.html and wa-tracker.html can wire this in with just a
+  // couple of function calls each. See the long comment above
+  // createEditLock() below for the full design. ----
+  var DEVICE_NAME_KEY = "installPlanner.deviceName";
+  var deviceNamePending = null; // queued callbacks if the modal is already open (so a second caller doesn't open a second modal)
+
+  function injectLockStyles(){
+    if (document.getElementById("wa-lock-style")) return;
+    var style = document.createElement("style");
+    style.id = "wa-lock-style";
+    style.textContent =
+      ".wa-lock-modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px;font-family:inherit;}"+
+      ".wa-lock-modal-box{background:#fff;border-radius:12px;padding:22px 24px;max-width:360px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.35);}"+
+      ".wa-lock-modal-box h3{margin:0 0 8px;font-size:17px;color:#0f172a;}"+
+      ".wa-lock-modal-box p{margin:0 0 14px;font-size:13px;color:#475569;line-height:1.4;}"+
+      ".wa-lock-modal-box input{width:100%;box-sizing:border-box;padding:9px 11px;font-size:14px;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:14px;font-family:inherit;}"+
+      ".wa-lock-modal-box input:focus{outline:2px solid #2563eb;outline-offset:1px;}"+
+      ".wa-lock-modal-actions{display:flex;justify-content:flex-end;}"+
+      ".wa-lock-modal-actions button{background:#2563eb;color:#fff;border:none;border-radius:8px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;}"+
+      ".wa-lock-modal-actions button:disabled{background:#93c5fd;cursor:not-allowed;}"+
+      ".wa-lock-banner{position:fixed;left:0;right:0;z-index:99998;display:none;align-items:center;gap:12px;padding:10px 16px;background:#fef3c7;border-bottom:1px solid #f59e0b;color:#78350f;font-size:13px;line-height:1.35;box-shadow:0 2px 8px rgba(0,0,0,.08);font-family:inherit;}"+
+      ".wa-lock-banner-icon{font-size:16px;flex:none;}"+
+      ".wa-lock-banner-text{flex:1 1 auto;}"+
+      ".wa-lock-banner-text b{font-weight:700;}"+
+      ".wa-lock-banner button{flex:none;background:#78350f;color:#fff;border:none;border-radius:6px;padding:7px 14px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;font-family:inherit;}"+
+      ".wa-lock-overlay-active{pointer-events:none !important;user-select:none !important;opacity:.55 !important;filter:saturate(.65);transition:opacity .15s;}";
+    document.head.appendChild(style);
+  }
+
+  // Asks (once per device, via localStorage) who is using this browser, so
+  // the edit-lock banner below has a name to show other devices. Builds its
+  // own modal; calls back with the name either immediately (already known)
+  // or once the person submits it. Safe to call from both host pages on
+  // every load — after the first time, it never shows the modal again.
+  function ensureDeviceName(callback){
+    var existing = null;
+    try { existing = localStorage.getItem(DEVICE_NAME_KEY); } catch(e){}
+    if (existing && existing.trim()){ callback(existing.trim()); return; }
+    if (deviceNamePending){ deviceNamePending.push(callback); return; }
+    deviceNamePending = [callback];
+    injectLockStyles();
+    var backdrop = document.createElement("div");
+    backdrop.className = "wa-lock-modal-backdrop";
+    backdrop.innerHTML =
+      '<div class="wa-lock-modal-box">'+
+        '<h3>Who’s using this device?</h3>'+
+        '<p>This name is shown to teammates if they try to edit the tracker at the same time as you. It’s only asked once per device.</p>'+
+        '<input type="text" maxlength="40" placeholder="e.g. Steve, Office PC, Factory Tablet" />'+
+        '<div class="wa-lock-modal-actions"><button type="button" disabled>Continue</button></div>'+
+      '</div>';
+    document.body.appendChild(backdrop);
+    var input = backdrop.querySelector("input");
+    var btn = backdrop.querySelector("button");
+    function updateBtn(){ btn.disabled = !input.value.trim(); }
+    input.addEventListener("input", updateBtn);
+    input.addEventListener("keydown", function(e){ if (e.key==="Enter" && input.value.trim()) submit(); });
+    function submit(){
+      var name = input.value.trim();
+      if (!name) return;
+      try { localStorage.setItem(DEVICE_NAME_KEY, name); } catch(e){}
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      var cbs = deviceNamePending || [];
+      deviceNamePending = null;
+      cbs.forEach(function(cb){ cb(name); });
+    }
+    btn.addEventListener("click", submit);
+    setTimeout(function(){ input.focus(); }, 30);
+  }
+
+  // ---- Edit lock: only one device may actively edit a given domain at a
+  // time (the main board/schedule/daily/installation-status side, or the WA
+  // tracker side) — backed by one small Firestore doc per domain, in a new
+  // "installPlannerLocks" collection, doc id = opts.lockId. wa-tracker.html
+  // and InstallPlanner.html's own WA tab both use lockId "wa" (same doc, so
+  // either one editing the WA tracker locks out the other); InstallPlanner's
+  // own Projects/Dashboard/Daily Schedule/Installation Status views use
+  // lockId "main" and are otherwise unaffected by WA-only edits elsewhere.
+  //
+  // A live onSnapshot listener drives the read-only state, so a device sees
+  // "someone else is editing" the moment it loads — it doesn't need to try
+  // an edit first to find out. Acquiring/renewing is a Firestore transaction
+  // (free, stale — no heartbeat in STALE_MS — or already mine → take it;
+  // otherwise leave the current owner alone), so two devices racing to grab
+  // a free lock at the same instant can't both win: Firestore's transaction
+  // retry handles that.
+  //
+  // opts = { db, lockId, ownerName, containers, onChange }
+  //   db:         an initialized firebase.firestore() instance
+  //   lockId:     "main" | "wa" | any string — one Firestore doc per id
+  //   ownerName:  the name to show other devices while this one holds it
+  //   containers: DOM elements to read-only-overlay (pointer-events off +
+  //               dimmed) while someone else holds the lock — pass the
+  //               stable outer view containers (e.g. #schedule-view), not
+  //               elements render() replaces wholesale, so the class
+  //               survives the next re-render
+  //   onChange:   optional callback(state) fired whenever lock state changes
+  //
+  // Returns { noteActivity(), release(), takeOver(), getState(), destroy() }.
+  // Call noteActivity() from the input/edit handlers for that domain — it
+  // debounces its own Firestore reads/writes, so it's safe to call on every
+  // keystroke. This is a UI nicety on top of the existing save/sync path,
+  // not part of it: it never changes what gets saved or when.
+  var LOCK_STALE_MS = 45000;
+  var LOCK_HEARTBEAT_MS = 10000;
+  var LOCK_IDLE_RELEASE_MS = 60000;
+  var lockBannerStack = []; // currently-shown lock banners, so a second one stacks below the first instead of overlapping it
+
+  function createEditLock(opts){
+    injectLockStyles();
+    var db = opts.db;
+    var lockId = opts.lockId;
+    var ownerName = opts.ownerName || "Someone";
+    var containers = (opts.containers || []).filter(function(c){ return !!c; });
+    var onChange = opts.onChange || function(){};
+    var clientId = "c"+Date.now().toString(36)+Math.random().toString(36).slice(2,9);
+    var lockRef = db.collection("installPlannerLocks").doc(lockId);
+
+    var remote = null;       // last known doc data: {owner, clientId, startedAtMs, lastHeartbeatMs}
+    var lastActivityMs = 0;
+    var lastTxnAttemptMs = 0;
+    var destroyed = false;
+
+    var banner = document.createElement("div");
+    banner.className = "wa-lock-banner";
+    banner.innerHTML = '<span class="wa-lock-banner-icon" aria-hidden="true">🔒</span>'+
+      '<span class="wa-lock-banner-text"></span>'+
+      '<button type="button">Take over anyway</button>';
+    document.body.appendChild(banner);
+    var bannerText = banner.querySelector(".wa-lock-banner-text");
+    banner.querySelector("button").addEventListener("click", function(){ takeOver(); });
+    lockBannerStack.push(banner);
+
+    function isStale(doc){
+      if (!doc || !doc.owner) return true;
+      return (Date.now() - (doc.lastHeartbeatMs || 0)) > LOCK_STALE_MS;
+    }
+    function iAmOwner(doc){ return !!doc && doc.clientId === clientId; }
+
+    function runTxn(force){
+      return db.runTransaction(function(txn){
+        return txn.get(lockRef).then(function(snap){
+          var doc = snap.exists ? snap.data() : null;
+          var now = Date.now();
+          var free = !doc || !doc.owner || isStale(doc) || iAmOwner(doc);
+          if (force || free){
+            var startedAtMs = (!force && iAmOwner(doc) && doc.startedAtMs) ? doc.startedAtMs : now;
+            var next = { owner: ownerName, clientId: clientId, startedAtMs: startedAtMs, lastHeartbeatMs: now };
+            txn.set(lockRef, next);
+            return next;
+          }
+          return doc; // someone else genuinely holds it — leave it alone
+        });
+      });
+    }
+
+    function acquireOrRenew(){
+      if (destroyed) return;
+      lastTxnAttemptMs = Date.now();
+      runTxn(false).then(function(doc){ remote = doc; refreshUI(); }).catch(function(){ /* transient — next tick retries */ });
+    }
+
+    function takeOver(){
+      if (destroyed) return;
+      runTxn(true).then(function(doc){ remote = doc; lastActivityMs = Date.now(); refreshUI(); }).catch(function(){});
+    }
+
+    function release(){
+      if (destroyed) return;
+      db.runTransaction(function(txn){
+        return txn.get(lockRef).then(function(snap){
+          var doc = snap.exists ? snap.data() : null;
+          if (doc && doc.clientId === clientId){
+            txn.set(lockRef, { owner:null, clientId:null, startedAtMs:null, lastHeartbeatMs:null });
+          }
+        });
+      }).catch(function(){});
+    }
+
+    // Call this from the edit handlers for this lock's domain. Cheap to call
+    // on every keystroke: it only actually touches Firestore when we don't
+    // already hold the lock (debounced to at most once every 2s), or every
+    // ~10s while we do (the heartbeat below).
+    function noteActivity(){
+      lastActivityMs = Date.now();
+      if (!iAmOwner(remote) && (Date.now() - lastTxnAttemptMs) > 2000) acquireOrRenew();
+    }
+
+    function anyContainerVisible(){
+      if (!containers.length) return true;
+      for (var i=0; i<containers.length; i++){
+        var c = containers[i];
+        if (c && !c.hidden && c.offsetParent !== null) return true;
+      }
+      return false;
+    }
+
+    function restackBanners(){
+      var top = 0;
+      lockBannerStack.forEach(function(b){
+        if (b.style.display === "none") return;
+        b.style.top = top+"px";
+        top += (b.offsetHeight || 40);
+      });
+    }
+
+    var wasReadOnly = false;
+    function refreshUI(){
+      var readOnly = !!remote && !!remote.owner && !iAmOwner(remote) && !isStale(remote);
+      containers.forEach(function(c){ if (c) c.classList.toggle("wa-lock-overlay-active", readOnly); });
+      if (readOnly && !wasReadOnly){
+        // The lock just changed hands while this device may have had a
+        // field mid-edit — pointer-events:none (above) stops new clicks,
+        // but an already-focused field still takes keystrokes, so blur it
+        // too if it's inside one of this lock's containers.
+        var active = document.activeElement;
+        if (active && containers.some(function(c){ return c && c.contains(active); })) active.blur();
+      }
+      wasReadOnly = readOnly;
+      var show = readOnly && anyContainerVisible();
+      banner.style.display = show ? "flex" : "none";
+      if (show){
+        bannerText.innerHTML = "<b>"+escText(remote.owner)+"</b> is currently editing"+(lockId==="wa" ? " the WA tracker" : " this screen")+" (started "+relativeAge(Date.now()-(remote.startedAtMs||Date.now()))+"). Your changes here won’t be saved until it’s free, or you can take over.";
+      }
+      restackBanners();
+      onChange({ readOnly: readOnly, owner: remote && remote.owner, mine: iAmOwner(remote), startedAtMs: remote && remote.startedAtMs });
+    }
+
+    var unsub = lockRef.onSnapshot(function(snap){
+      remote = snap.exists ? snap.data() : null;
+      refreshUI();
+    }, function(){ /* ignore transient listen errors — the next activity/heartbeat tick retries */ });
+
+    var heartbeatTimer = setInterval(function(){
+      if (destroyed) return;
+      if (iAmOwner(remote)){
+        if ((Date.now() - lastActivityMs) > LOCK_IDLE_RELEASE_MS) release();
+        else acquireOrRenew();
+      }
+    }, LOCK_HEARTBEAT_MS);
+
+    var uiTimer = setInterval(refreshUI, 1000); // cheap local-only recheck, so switching tabs/views updates the banner even with no new snapshot
+
+    function onUnload(){ if (iAmOwner(remote)) release(); }
+    window.addEventListener("beforeunload", onUnload);
+
+    function destroy(){
+      destroyed = true;
+      clearInterval(heartbeatTimer);
+      clearInterval(uiTimer);
+      if (unsub) unsub();
+      window.removeEventListener("beforeunload", onUnload);
+      var idx = lockBannerStack.indexOf(banner);
+      if (idx>=0) lockBannerStack.splice(idx,1);
+      if (banner.parentNode) banner.parentNode.removeChild(banner);
+    }
+
+    return {
+      noteActivity: noteActivity,
+      release: release,
+      takeOver: takeOver,
+      getState: function(){ return { readOnly: !!remote && !!remote.owner && !iAmOwner(remote) && !isStale(remote), owner: remote && remote.owner, mine: iAmOwner(remote) }; },
+      destroy: destroy
+    };
+  }
+
   // ---- header/column layout: every column is resizable (drag the handle
   // on its right edge) and its width lives in a CSS custom property
   // (--wa-w-<key>) so both host pages can resize independently per device —
@@ -842,6 +1110,8 @@ var SEED_ROWS = [
     fieldEditBannerHTML: fieldEditBannerHTML,
     wireFieldEditBanner: wireFieldEditBanner,
     sweepFieldHighlights: sweepFieldHighlights,
+    ensureDeviceName: ensureDeviceName,
+    createEditLock: createEditLock,
     escText: escText,
     escAttr: escAttr,
     fmtDateDisplay: fmtDateDisplay,

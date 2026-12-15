@@ -784,6 +784,8 @@
   var FIREBASE_DOC_ID = "shared";
   var fsDocRef = null;
   var applyingRemoteUpdate = false;
+  var dbRef = null; // the firebase.firestore() instance itself, kept around so the edit-lock (below) can open its own collection on the same backend
+  var editLock = null; // WA.createEditLock() instance — only created once we know we're actually on the shared Firestore backend (see init())
 
   function firebaseConfigLooksReal(cfg){
     return !!(cfg && cfg.apiKey && cfg.projectId &&
@@ -825,6 +827,7 @@
   }
 
   function scheduleSave(){
+    if (editLock) editLock.noteActivity();
     setSaveStatus("editing");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(doSave, 600);
@@ -877,6 +880,7 @@
       try{
         if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(cfg);
         var db = firebase.firestore();
+        dbRef = db;
         fsDocRef = db.collection(FIREBASE_COLLECTION).doc(FIREBASE_DOC_ID);
         var settled = false;
 
@@ -1273,6 +1277,24 @@
     setSaveStatus("connecting");
     await initBackend();
     setSaveStatus(backendMode === "firebase" ? "synced" : "local-saved");
+    // Edit lock: only meaningful once we're actually on the shared backend
+    // (in local-only mode there's no "someone else" to contend with). Shares
+    // its "wa" lock id with InstallPlanner.html's own WA Tracker tab, so
+    // whichever page starts editing first locks out the other.
+    if (backendMode === "firebase" && dbRef){
+      WA.ensureDeviceName(function(name){
+        editLock = WA.createEditLock({
+          db: dbRef,
+          lockId: "wa",
+          ownerName: name,
+          containers: [
+            document.querySelector(".board-wrap"),
+            document.getElementById("add-btn"),
+            document.getElementById("import-btn")
+          ]
+        });
+      });
+    }
     render();
     tickClock();
     setInterval(tickClock, 1000);

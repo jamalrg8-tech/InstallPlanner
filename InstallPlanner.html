@@ -4814,6 +4814,9 @@ var INSTALLATION_STATUS_SEED_RAW = [
   var FIREBASE_DOC_ID = "shared";
   var fsDocRef = null;
   var applyingRemoteUpdate = false;
+  var dbRef = null; // the firebase.firestore() instance itself — kept around so the edit locks (below) can open their own collection on the same backend
+  var mainLock = null; // WA.createEditLock() for Projects/Dashboard/Daily Schedule/Installation Status
+  var waLock = null;   // WA.createEditLock() for the WA Tracker tab — same lock id as wa-tracker.html, so either page locks out the other
 
   function firebaseConfigLooksReal(cfg){
     return !!(cfg && cfg.apiKey && cfg.projectId &&
@@ -4903,7 +4906,14 @@ var INSTALLATION_STATUS_SEED_RAW = [
     label.textContent = def.label;
   }
 
-  function scheduleSave(){
+  // domain: "main" (default — Projects/Dashboard/Daily Schedule/Installation
+  // Status) or "wa" (the WA Tracker tab). Only decides which edit lock's
+  // activity/heartbeat this save counts toward — it never changes what gets
+  // saved or when; doSave() still writes every field together, as it always
+  // has (see the long comment on that below).
+  function scheduleSave(domain){
+    if (domain === "wa"){ if (waLock) waLock.noteActivity(); }
+    else { if (mainLock) mainLock.noteActivity(); }
     setSaveStatus("editing");
     clearTimeout(saveTimer);
     saveTimer = setTimeout(doSave, 600);
@@ -4963,6 +4973,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
       try{
         if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(cfg);
         var db = firebase.firestore();
+        dbRef = db;
         fsDocRef = db.collection(FIREBASE_COLLECTION).doc(FIREBASE_DOC_ID);
         var settled = false;
 
@@ -5065,6 +5076,29 @@ var INSTALLATION_STATUS_SEED_RAW = [
     } finally {
       if (btn) btn.disabled = false;
     }
+  }
+
+  // ---- Auto-reconnect: makes the app "sync automatically no matter which
+  // computer it's on" without anyone needing to notice "Saved on this
+  // device only" and click Sync now. Any device that's ever stuck in
+  // local-only mode (opened before Firebase was set up, started offline, a
+  // network blip at the wrong moment) retries the shared connection
+  // quietly in the background every 25s; it's a no-op whenever
+  // backendMode is already "firebase", so this is safe to just always have
+  // running. A toast only appears on an actual local→shared transition —
+  // not on every successful check while already connected — so it's never
+  // noisy for the normal case. ----
+  function startAutoReconnect(){
+    setInterval(function(){
+      if (backendMode === "firebase") return;
+      connectFirestore().then(function(ok){
+        if (ok){
+          render();
+          doSave();
+          showToast("Reconnected — this device is syncing with the team again.", null, null);
+        }
+      });
+    }, 25000);
   }
 
   // ---- rendering ----
@@ -6769,7 +6803,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
         lastSnapshotForUndo = cloneState();
         state.waRows.splice(waIdx,1);
         render();
-        scheduleSave();
+        scheduleSave("wa");
         showToast("Row deleted.", "Undo", undoLast);
       }
     } else if (action.type === "delete-daily-task"){
@@ -7436,7 +7470,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
       // "change" event doesn't have that same mid-typing fragility).
       // render() already refreshes both banners at its end.
       render();
-      scheduleSave();
+      scheduleSave("wa");
       return;
     }
 
@@ -7466,7 +7500,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
     // row's label current, and the field-updated banner to this very edit.
     if (dueBanner) dueBanner.refresh();
     if (editBanner) editBanner.refresh();
-    scheduleSave();
+    scheduleSave("wa");
   });
 
   // ---- helper teams checklist: a checkbox change here is delivered as a
@@ -7564,7 +7598,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
       row[field] = isoVal;
       WA.markFieldEdited(row, field);
       render();
-      scheduleSave();
+      scheduleSave("wa");
     });
   }
 
@@ -8309,7 +8343,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
       state.waRows.push(newWaGroupRow);
       if (waCollapsedGroups[waGroupKey]){ waCollapsedGroups[waGroupKey] = false; saveWaGroupPrefs(); }
       render();
-      scheduleSave();
+      scheduleSave("wa");
       var newWaGroupInput = document.getElementById("wa-tracker-board").querySelector('[data-wa-field="description"][data-id="'+newWaGroupRow.id+'"]');
       if (newWaGroupInput){ newWaGroupInput.focus(); newWaGroupInput.scrollIntoView({block:"center"}); }
       return;
@@ -8460,7 +8494,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
       var newRow = WA.newRow();
       state.waRows.push(newRow);
       render();
-      scheduleSave();
+      scheduleSave("wa");
       var waInput = document.getElementById("wa-tracker-board").querySelector('[data-wa-field="no"][data-id="'+newRow.id+'"]');
       if (waInput){ waInput.focus(); document.getElementById("wa-tracker-scroll").scrollTop = document.getElementById("wa-tracker-scroll").scrollHeight; }
       return;
@@ -9506,7 +9540,11 @@ var INSTALLATION_STATUS_SEED_RAW = [
       state = lastSnapshotForUndo;
       lastSnapshotForUndo = null;
       render();
+      // Undo can restore an action from either domain (a WA row delete as
+      // easily as a project delete), so claim/renew both locks here rather
+      // than guessing which one the undone action belonged to.
       scheduleSave();
+      if (waLock) waLock.noteActivity();
     }
   }
 
@@ -9584,7 +9622,7 @@ var INSTALLATION_STATUS_SEED_RAW = [
         lastSnapshotForUndo = cloneState();
         state.waRows = (state.waRows||[]).concat(imported);
         render();
-        scheduleSave();
+        scheduleSave("wa");
         showToast("Imported "+imported.length+" row"+(imported.length===1?"":"s")+" from "+file.name+".", "Undo", undoLast);
       } catch(err){
         showToast("Couldn't read that file. Try exporting as .xlsx or .csv.", null, null);
@@ -9914,6 +9952,45 @@ var INSTALLATION_STATUS_SEED_RAW = [
     setSaveStatus("connecting");
     await initBackend();
     setSaveStatus(backendMode === "firebase" ? "synced" : "local-saved");
+    // Edit locks: only meaningful once we're actually on the shared backend
+    // (in local-only mode there's no "someone else" to contend with). Two
+    // independent locks, so someone editing the WA tracker never locks out
+    // the Projects/Dashboard/Daily Schedule/Installation Status side and
+    // vice versa — see the long comment on WA.createEditLock() in
+    // wa-shared.js for the full design. The "wa" lock id is shared with
+    // wa-tracker.html's own lock, so either page locks out the other.
+    if (backendMode === "firebase" && dbRef){
+      WA.ensureDeviceName(function(name){
+        mainLock = WA.createEditLock({
+          db: dbRef,
+          lockId: "main",
+          ownerName: name,
+          containers: [
+            document.getElementById("add-btn"),
+            document.getElementById("import-input"),
+            document.getElementById("schedule-view"),
+            document.getElementById("detail-view"),
+            document.getElementById("allocation-view"),
+            document.getElementById("dashboard-view"),
+            document.getElementById("dashboard-drilldown-view"),
+            document.getElementById("daily-view"),
+            document.getElementById("installstatus-view"),
+            document.getElementById("installstatus-detail-view"),
+            document.getElementById("installstatus-gantt-view")
+          ]
+        });
+        waLock = WA.createEditLock({
+          db: dbRef,
+          lockId: "wa",
+          ownerName: name,
+          containers: [ document.getElementById("wa-view") ]
+        });
+      });
+      // Not stuck in local-only mode at startup, but the background
+      // reconnect loop below still runs — it's a no-op whenever
+      // backendMode is already "firebase" (see its own comment).
+    }
+    startAutoReconnect();
     render();
     tickClock();
     setInterval(tickClock, 1000);
